@@ -24,9 +24,10 @@ state between runs. The person types the password; an agent never does.
   same and waits (300 s).
 - A sign-in seen by `login` or `connect` saves the DGFiP session cookies (no
   password, no Radware/Imperva bot-manager cookies) to
-  `~/.config/impots-cli/config.json` (chmod 600) and, through the vault broker
-  (`claudine-secret auth save impots`), to 1Password. It is saved again only when
-  the cookies changed.
+  `~/.config/impots-cli/config.json` (chmod 600), marked pending. It is saved
+  again only when the cookies changed. Only `impots auth-sync` writes to the vault
+  (`claudine-secret auth save impots`, 1Password), so run it on the Mac after
+  `impots login`; nothing else prompts for 1Password.
 - On a machine with no display (Linux without `DISPLAY`), Chrome runs headless
   (`--headless=new`; force with `--headless/--headed` or `IMPOTS_HEADLESS=1/0`) and
   nobody can sign in there. When the profile has no live session, the CLI loads
@@ -35,7 +36,8 @@ state between runs. The person types the password; an agent never does.
   log in on the Mac with `impots login`, then run `impots auth-sync` on the Mac.
 - `impots auth-status [--json]` says where the session lives (vault, local,
   pending) and when it was saved, without secrets. `impots auth-sync` pushes the
-  local session to the vault and exits 3 while the sync is still pending.
+  local session to the vault, clears the pending mark, and exits 3 while the
+  sync is still pending.
 - The DGFiP session expires quickly when idle (observed: gone within the same
   working session, exact duration not measured), so expect to ask the user for
   `impots connect` (or `! impots login`) before most runs; a box then needs a
@@ -72,7 +74,7 @@ impots download 0123456789 abcdef0123      # by id from `impots documents`
 impots message 1234567890 --save           # + attachments and accusés de réception
 impots send --topic 14 --body-file q.txt --attach avis.pdf          # DRY RUN: validated recap, then abandoned
 impots send --topic 14 --body-file q.txt --attach avis.pdf --yes    # really sends
-impots login                               # Mac terminal: wait for a manual sign-in, save the session
+impots login                               # Mac terminal: wait for a manual sign-in, save the session locally
 impots auth-sync                           # push the saved session to the vault (exit 3 = still pending)
 ```
 
