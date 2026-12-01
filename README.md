@@ -30,6 +30,13 @@ dans un onglet connecté, et la messagerie est pilotée par son vrai DOM.
 Le Chrome dédié (profil `~/.impots-chrome`, port 9224) démarre tout seul. Il garde
 les cookies et l'appareil de confiance d'un lancement à l'autre.
 
+Sur une machine sans écran (un serveur Linux), ce Chrome tourne en headless et
+personne ne peut s'y connecter. La session vient alors du Mac : `impots login`
+y enregistre les cookies de session DGFiP dans `~/.config/impots-cli/config.json`
+et, via le coffre (`claudine-secret`), les rend disponibles aux autres machines,
+qui les injectent dans Chrome avant d'ouvrir le site. `impots auth-sync` relance
+la synchronisation, `impots auth-status` dit où est la session.
+
 ## Installation
 
 ```bash

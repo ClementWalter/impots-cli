@@ -410,7 +410,12 @@ def test_no_chrome_names_the_fix(monkeypatch):
 
 
 class StubTab:
-    """Answers the evaluations `documents` makes, from the synthetic pages."""
+    """Answers the evaluations `documents` makes, from the synthetic pages, in a signed-in profile."""
+
+    headless = False
+
+    def cookies(self):
+        return [{"name": "fsdgfippart", "value": "v", "domain": ".cfspart.impots.gouv.fr", "path": "/"}]
 
     def ev(self, expr):
         if "location.href" in expr:
@@ -533,10 +538,6 @@ def test_send_without_confirmation_dialog_is_an_error(send_stubs, send_tab, monk
     assert "confirmation dialog did not open" in res.output
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
-
-
 class SignedOutTab:
     """A tab on the DGFiP login page: every logged-in check fails; records navigations."""
 
@@ -563,11 +564,11 @@ def signed_out(monkeypatch):
 
 
 def test_connect_signed_out_reports_next_step(signed_out):
-    assert json.loads(CliRunner().invoke(ic.cli, ["connect", "--json"]).output)["connected"] is False
+    assert json.loads(CliRunner().invoke(ic.cli, ["--headed", "connect", "--json"]).output)["connected"] is False
 
 
 def test_connect_signed_out_opens_login_page(signed_out):
-    CliRunner().invoke(ic.cli, ["connect"])
+    CliRunner().invoke(ic.cli, ["--headed", "connect"])
     assert signed_out.visited == [ic.HOME_URL]
 
 
@@ -575,3 +576,8 @@ def test_connect_signed_out_opens_login_page(signed_out):
 def test_env_value(monkeypatch, value, expected):
     monkeypatch.setenv("IMPOTS_TEST_VAR", value)
     assert ic.env_value("IMPOTS_TEST_VAR") == expected
+
+
+if __name__ == "__main__":
+    # The whole folder: the session and vault tests live in test_auth.py.
+    sys.exit(pytest.main([str(Path(__file__).resolve().parent), "-q"]))
