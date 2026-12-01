@@ -12,19 +12,36 @@ Fallback: `<skill-dir>/bin/impots`. Each command takes `--help` with examples.
 
 ## Authentication
 
-No credential is stored. The CLI drives a dedicated Chrome (profile
-`~/.impots-chrome`, DevTools port 9224, started on demand). That profile keeps the
-session cookies and the trusted-device state between runs.
+The CLI drives a dedicated Chrome (profile `~/.impots-chrome`, DevTools port 9224,
+started on demand). That profile keeps the session cookies and the trusted-device
+state between runs. The person types the password; an agent never does.
 
-- Not signed in → every command fails with
-  ``Not signed in to impots.gouv.fr — run `impots connect` …``.
-- `impots connect` opens the window on the login page and returns at once with
+- On the Mac: not signed in → every command fails with
+  ``Not signed in to impots.gouv.fr — run `impots connect` …``. `impots connect`
+  opens the window on the login page and returns at once with
   `"connected": false`; ask the person to sign in there (numéro fiscal + mot de
-  passe, or FranceConnect), then retry. The person types the password; an agent
-  never does. In a terminal, `impots login` does the same and waits (300 s).
+  passe, or FranceConnect), then retry. In a terminal, `impots login` does the
+  same and waits (300 s).
+- A sign-in seen by `login` or `connect` saves the DGFiP session cookies (no
+  password, no Radware/Imperva bot-manager cookies) to
+  `~/.config/impots-cli/config.json` (chmod 600) and, through the vault broker
+  (`claudine-secret auth save impots`), to 1Password. It is saved again only when
+  the cookies changed.
+- On a machine with no display (Linux without `DISPLAY`), Chrome runs headless
+  (`--headless=new`; force with `--headless/--headed` or `IMPOTS_HEADLESS=1/0`) and
+  nobody can sign in there. When the profile has no live session, the CLI loads
+  the saved one (a pending local login, then the vault, then the local copy) and
+  sets it in Chrome over CDP before loading the site. Errors there name the fix:
+  log in on the Mac with `impots login`, then run `impots auth-sync` on the Mac.
+- `impots auth-status [--json]` says where the session lives (vault, local,
+  pending) and when it was saved, without secrets. `impots auth-sync` pushes the
+  local session to the vault and exits 3 while the sync is still pending.
 - The DGFiP session expires quickly when idle (observed: gone within the same
   working session, exact duration not measured), so expect to ask the user for
-  `impots connect` (or `! impots login`) before most runs.
+  `impots connect` (or `! impots login`) before most runs; a box then needs a
+  fresh `impots auth-sync`.
+- If the bot manager blocks a browser, the error quotes the evidence (HTTP
+  status, page host, title). Never try to solve or get around the challenge.
 
 ## Output conventions
 
@@ -37,6 +54,7 @@ session cookies and the trusted-device state between runs.
 ```bash
 # Read
 impots connect --json                      # open the window; signed in or not (returns at once)
+impots auth-status --json                  # where the saved session lives; no secrets
 impots whoami                              # name, numéro fiscal, unread message count
 impots documents                           # every document, all years (id last)
 impots documents --year 2026 --json
@@ -54,7 +72,8 @@ impots download 0123456789 abcdef0123      # by id from `impots documents`
 impots message 1234567890 --save           # + attachments and accusés de réception
 impots send --topic 14 --body-file q.txt --attach avis.pdf          # DRY RUN: validated recap, then abandoned
 impots send --topic 14 --body-file q.txt --attach avis.pdf --yes    # really sends
-impots login                               # terminal only: wait for a manual sign-in
+impots login                               # Mac terminal: wait for a manual sign-in, save the session
+impots auth-sync                           # push the saved session to the vault (exit 3 = still pending)
 ```
 
 ## Recipes

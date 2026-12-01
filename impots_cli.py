@@ -25,12 +25,18 @@ messagerie's real DOM (clicks, PrimeFaces ajax queue, file inputs).
 
 The dedicated Chrome (profile ~/.impots-chrome, port 9224) is launched on
 demand and keeps cookies and device trust between runs; `impots login` opens
-it on the login page and waits for the person to sign in.
+it on the login page and waits for the person to sign in. On a machine with no
+display (a Linux box) that Chrome runs headless and nobody can sign in there:
+the session comes from the Mac instead. A login saves the DGFiP session
+cookies through the shared vault broker (`claudine-secret auth … impots`) and
+to ~/.config/impots-cli/config.json; a profile with no session loads them back
+and sets them in Chrome over CDP before the first page load.
 """
 
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -64,7 +70,20 @@ def env_value(name: str) -> str:
     return "" if value.startswith("${") else value
 
 
+def headless_default(platform: str, environ: dict) -> bool:
+    """Headless when nobody can see a window: Linux with no X11/Wayland display.
+
+    IMPOTS_HEADLESS=1/0 forces it either way.
+    """
+    forced = (environ.get("IMPOTS_HEADLESS") or "").strip()
+    if forced in ("0", "1"):
+        return forced == "1"
+    return platform.startswith("linux") and not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))
+
+
 DEFAULT_CDP = env_value("IMPOTS_CDP_URL") or "http://localhost:9224"
+CONFIG_PATH = Path.home() / ".config" / "impots-cli" / "config.json"
+CONNECTOR = "impots"
 PROFILE_DIR = Path(env_value("IMPOTS_CHROME_PROFILE") or Path.home() / ".impots-chrome")
 # The extension's Download folder setting, else ~/Downloads/impots.
 DOWNLOAD_DIR = Path(env_value("IMPOTS_DOWNLOAD_DIR") or Path.home() / "Downloads" / "impots").expanduser()
@@ -81,6 +100,15 @@ SEND_CHECK_DELAY = 3.0
 SEND_CONFIRM_BTN = "dlgFormValider:confirmerCreationDmdBtnDlg"
 NOT_LOGGED = ("Not signed in to impots.gouv.fr — run `impots connect` (the connect tool in Claude): it opens a "
               "Chrome window on the login page; sign in there, then retry.")
+SHARE_FIX = "log in on the Mac with `impots login`, then run `impots auth-sync` there"
+# Hosts whose cookies make up a DGFiP session (portal, messagerie, login IdP).
+SESSION_URLS = [f"{ORIGIN}/", f"{ORIGIN}/enp/", f"{ORIGIN}/gaia2-zu-mapi/",
+                "https://cfspart-idp.impots.gouv.fr/", "https://www.impots.gouv.fr/"]
+# Bot-manager and WAF state (Radware, Imperva) belongs to the browser that earned it; it is never copied.
+BOT_COOKIE_PREFIXES = ("__uzm", "incap_ses_", "visid_incap_", "nlbi_")
+# Host or title of a Radware challenge or block page. Page bodies are not scanned:
+# the normal login page loads Radware's own script too.
+BLOCK_MARKERS = ("radware", "perfdrive", "shieldsquare", "captcha", "bot manager")
 
 # Resolves once PrimeFaces' ajax queue is drained (the DOM is then up to date).
 WAIT_JS = """(async()=>{for(let i=0;i<120;i++){await new Promise(r=>setTimeout(r,250));
@@ -393,6 +421,165 @@ def check_attachments(paths: list[Path]) -> None:
         raise click.BadParameter(f"attachments total {total / 1e6:.1f} MB > 20 MB limit", param_hint="--attach")
 
 
+def session_cookies(raw: list[dict], now: float) -> list[dict]:
+    """The DGFiP session out of a CDP cookie list: impots.gouv.fr only, live, no bot-manager state."""
+    out: dict[tuple, dict] = {}
+    for c in raw:
+        domain = c.get("domain") or ""
+        if not domain.lstrip(".").endswith("impots.gouv.fr") or c["name"].startswith(BOT_COOKIE_PREFIXES):
+            continue
+        expires = c.get("expires") or -1
+        if 0 < expires <= now:
+            continue
+        cookie = {"name": c["name"], "value": c["value"], "domain": domain, "path": c.get("path") or "/",
+                  "secure": bool(c.get("secure")), "httpOnly": bool(c.get("httpOnly"))}
+        if c.get("sameSite") in ("Strict", "Lax", "None"):
+            cookie["sameSite"] = c["sameSite"]
+        if expires > 0:
+            cookie["expires"] = expires
+        out[(cookie["name"], domain, cookie["path"])] = cookie
+    return list(out.values())
+
+
+def same_session(a: list[dict], b: list[dict]) -> bool:
+    """Whether two cookie lists hold the same values (order and flags ignored)."""
+    def key(cookies):
+        return {(c["name"], c["domain"], c["path"]): c["value"] for c in cookies}
+    return key(a) == key(b)
+
+
+def cdp_cookie(c: dict) -> dict:
+    """A saved cookie as a Network.setCookies param.
+
+    Host-only cookies (domain without a leading dot) are set through `url`, so
+    they stay host-only instead of widening to every subdomain.
+    """
+    param = {k: c[k] for k in ("name", "value", "path", "secure", "httpOnly", "sameSite", "expires") if k in c}
+    if c["domain"].startswith("."):
+        param["domain"] = c["domain"]
+    else:
+        param["url"] = f"https://{c['domain']}{c.get('path') or '/'}"
+    return param
+
+
+def block_evidence(status: int | None, url: str, title: str) -> str | None:
+    """A one-line description of a Radware challenge or block page, or None for a normal page."""
+    parsed = urllib.parse.urlparse(url or "")
+    haystack = f"{parsed.netloc} {title}".lower()
+    if not any(m in haystack for m in BLOCK_MARKERS) and status not in (403, 429):
+        return None
+    return f"HTTP {status if status else '?'}, page {parsed.netloc}{parsed.path}, title «{_clean(title)[:120]}»"
+
+
+def chrome_command(binary: str, port: int, profile: Path, url: str, headless: bool) -> list[str]:
+    """The command line of the dedicated Chrome."""
+    cmd = [binary, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+           "--no-first-run", "--no-default-browser-check"]
+    if headless:
+        cmd.append("--headless=new")
+    return [*cmd, url]
+
+
+def not_signed_in_message(blocked: str | None, had_saved: bool, headless: bool) -> str:
+    """The error for a browser that is not signed in, naming the fix."""
+    if blocked:
+        return (f"impots.gouv.fr's bot manager blocked this browser ({blocked}); it is not solved or bypassed. "
+                "Run the command on the Mac, where the dedicated Chrome has a window.")
+    if not headless:
+        return NOT_LOGGED
+    if had_saved:
+        return f"The saved impots.gouv.fr session was rejected (expired or signed out): {SHARE_FIX}."
+    return f"Not signed in to impots.gouv.fr and no saved session on this machine: {SHARE_FIX}."
+
+
+# ---------------------------------------------------------------------------
+# Saved session and the vault contract
+# ---------------------------------------------------------------------------
+
+def broker_helper() -> str:
+    """Path of the optional `claudine-secret` vault broker."""
+    return shutil.which("claudine-secret") or str(Path.home() / ".local/bin/claudine-secret")
+
+
+def auth_broker(operation: str, config: dict | None = None) -> dict:
+    """Talk to the vault broker; the session travels on stdin, never argv. {} when unavailable."""
+    args = [broker_helper(), "auth", operation, CONNECTOR]
+    if operation == "status":
+        args.append("--json")
+    try:
+        result = subprocess.run(args, input=json.dumps(config) if config is not None else None,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode not in (0, 3) or not result.stdout.strip():
+        return {}
+    if operation == "load" and result.returncode != 0:
+        return {}
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def pending_marker() -> Path:
+    return CONFIG_PATH.with_suffix(".pending")
+
+
+def read_local_config() -> dict:
+    """The working copy, or {} when absent or unreadable."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_config() -> dict:
+    """A login not yet synced first, then the vault, then the local working copy."""
+    if pending_marker().exists() and CONFIG_PATH.exists():
+        return read_local_config()
+    vault = auth_broker("load")
+    if vault.get("cookies"):
+        return vault
+    return read_local_config()
+
+
+def save_config(cfg: dict) -> None:
+    """Atomic chmod-600 write, then a best-effort vault sync."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    marker = pending_marker()
+    marker.touch(mode=0o600)
+    fd, tmp = tempfile.mkstemp(prefix=".auth-", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(cfg, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if not Path(broker_helper()).exists():
+        marker.unlink(missing_ok=True)  # no vault on this machine: the local file is the source
+        return
+    meta = auth_broker("save", cfg)
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        marker.unlink(missing_ok=True)
+    else:
+        log.warning("session saved locally; vault synchronization is pending (`impots auth-sync`)")
+
+
+def save_session(tab: "Tab") -> bool:
+    """Save the browser's DGFiP session when it differs from the working copy; True when saved."""
+    cookies = session_cookies(tab.cookies(), time.time())
+    if not cookies or same_session(cookies, read_local_config().get("cookies") or []):
+        return False
+    save_config({"cookies": cookies, "saved_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+    log.info("session saved (%d cookies)", len(cookies))
+    return True
+
+
 # ---------------------------------------------------------------------------
 # CDP plumbing
 # ---------------------------------------------------------------------------
@@ -420,28 +607,27 @@ def _chrome_binary() -> str | None:
     return None
 
 
-def _launch_chrome(cdp_url: str, url: str) -> None:
+def _launch_chrome(cdp_url: str, url: str, headless: bool) -> None:
     port = urllib.parse.urlparse(cdp_url).port or 9224
     binary = _chrome_binary()
     if not binary:
         raise click.ClickException(
             "Chrome not found; install Google Chrome or start one with "
-            f"--remote-debugging-port={port} --user-data-dir={PROFILE_DIR}")
-    log.info("starting the dedicated Chrome (profile %s, port %s)", PROFILE_DIR, port)
-    subprocess.Popen(
-        [binary, f"--remote-debugging-port={port}", f"--user-data-dir={PROFILE_DIR}",
-         "--no-first-run", "--no-default-browser-check", url],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            f"--remote-debugging-port={port} --user-data-dir={PROFILE_DIR}" + (" --headless=new" if headless else ""))
+    log.info("starting the dedicated Chrome (profile %s, port %s%s)", PROFILE_DIR, port, ", headless" if headless else "")
+    subprocess.Popen(chrome_command(binary, port, PROFILE_DIR, url, headless),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def _targets(cdp_url: str, auto_launch: bool) -> list[dict]:
+def _targets(cdp_url: str, auto_launch: bool, headless: bool) -> list[dict]:
     targets = _targets_or_none(cdp_url)
     if targets is not None:
         return targets
     host = urllib.parse.urlparse(cdp_url).hostname
     if not auto_launch or host not in ("localhost", "127.0.0.1", "::1"):
         raise click.ClickException(f"No Chrome DevTools at {cdp_url}; drop --no-launch or start Chrome.")
-    _launch_chrome(cdp_url, HOME_URL)
+    # Headless starts blank so a saved session can be set before the first page load.
+    _launch_chrome(cdp_url, "about:blank" if headless else HOME_URL, headless)
     for _ in range(40):
         time.sleep(0.5)
         if (targets := _targets_or_none(cdp_url)) is not None:
@@ -452,10 +638,18 @@ def _targets(cdp_url: str, auto_launch: bool) -> list[dict]:
 class Tab:
     """One Chrome tab driven over its CDP websocket."""
 
-    def __init__(self, ws_url: str):
+    def __init__(self, ws_url: str, headless: bool = False):
         # Chrome rejects the handshake when an Origin header is present.
         self.ws = websocket.create_connection(ws_url, timeout=180, suppress_origin=True)
         self._id = 0
+        self.headless = headless
+
+    def cookies(self) -> list[dict]:
+        """The browser's cookies for the DGFiP hosts."""
+        return self.call("Network.getCookies", {"urls": SESSION_URLS}).get("cookies", [])
+
+    def set_cookies(self, cookies: list[dict]) -> None:
+        self.call("Network.setCookies", {"cookies": [cdp_cookie(c) for c in cookies]})
 
     def call(self, method: str, params: dict | None = None) -> dict:
         self._id += 1
@@ -511,29 +705,59 @@ class Tab:
 def open_tab(ctx: click.Context) -> Tab:
     """Attach to an impots tab of the dedicated Chrome, opening one if needed."""
     o = ctx.obj
-    targets = _targets(o["cdp_url"], o["auto_launch"])
+    targets = _targets(o["cdp_url"], o["auto_launch"], o["headless"])
     pages = [t for t in targets if t.get("type") == "page"]
     mine = [t for t in pages if "impots.gouv.fr" in (t.get("url") or "")]
     if mine:
         target = mine[0]
     else:
-        target = _http_json(o["cdp_url"].rstrip("/") + "/json/new?" + urllib.parse.quote(HOME_URL, safe=""), "PUT")
+        # A blank tab, so a saved session can be set before the first page load.
+        target = _http_json(o["cdp_url"].rstrip("/") + "/json/new?about:blank", "PUT")
         time.sleep(1)
-    return Tab(target["webSocketDebuggerUrl"])
+    return Tab(target["webSocketDebuggerUrl"], o["headless"])
 
 
-def ensure_on_site(tab: Tab) -> None:
-    """Be on a logged-in cfspart page, so in-page fetches carry the session."""
+# Fetches the home page in the tab; a network error reads as status 0.
+PROBE_JS = """(async()=>{try{const r=await fetch('/enp/accueilensupres.do');
+ return JSON.stringify({status:r.status, url:r.url, html:await r.text()});}
+ catch(e){return JSON.stringify({status:0, url:'', html:''});}})()"""
+# Status of the page currently shown (Chrome's Navigation Timing).
+NAV_STATUS_JS = "(performance.getEntriesByType('navigation')[0]||{}).responseStatus||null"
+
+
+def _probe(tab: Tab) -> dict:
+    """Load the portal and report {signed_in, blocked}; `blocked` is evidence of a bot-manager page."""
     href = tab.ev("location.href") or ""
     if not href.startswith(ORIGIN):
         href = tab.navigate(HOME_URL)
-    if not href.startswith(ORIGIN):
-        raise click.ClickException(NOT_LOGGED)
-    probe = tab.ev("(async()=>{const r=await fetch('/enp/accueilensupres.do');"
-                   "return JSON.stringify({url:r.url, html:await r.text()});})()")
-    data = json.loads(probe)
-    if not data["url"].startswith(ORIGIN) or not parse_logged_in(data["html"]):
-        raise click.ClickException(NOT_LOGGED)
+    title = tab.ev("document.title") or ""
+    if href.startswith(ORIGIN):
+        data = json.loads(tab.ev(PROBE_JS))
+    else:
+        data = {"status": tab.ev(NAV_STATUS_JS), "url": href,
+                "html": tab.ev("document.documentElement.outerHTML") or ""}
+    signed_in = data["url"].startswith(ORIGIN) and parse_logged_in(data["html"])
+    blocked = None if signed_in else block_evidence(data["status"], data["url"] or href, title)
+    return {"signed_in": signed_in, "blocked": blocked}
+
+
+def ensure_on_site(tab: Tab) -> None:
+    """Be on a logged-in cfspart page, so in-page fetches carry the session.
+
+    The browser's own session wins. When it has none, or a dead one, the saved
+    session (pending login, vault, then local copy) is set over CDP and tried.
+    """
+    probe = _probe(tab) if tab.cookies() else {"signed_in": False, "blocked": None}
+    if probe["signed_in"]:
+        return
+    saved = load_config().get("cookies") or []
+    if saved and not same_session(saved, session_cookies(tab.cookies(), time.time())):
+        log.info("loading the saved impots.gouv.fr session")
+        tab.set_cookies(saved)
+        probe = _probe(tab)
+        if probe["signed_in"]:
+            return
+    raise click.ClickException(not_signed_in_message(probe["blocked"], bool(saved), tab.headless))
 
 
 def open_messagerie(tab: Tab) -> None:
@@ -614,20 +838,31 @@ def unique_path(dest: Path) -> Path:
 @click.option("--cdp-url", default=DEFAULT_CDP, show_default=True, help="DevTools URL of the dedicated Chrome.")
 @click.option("--launch/--no-launch", "auto_launch", default=True, show_default=True,
               help="Start the dedicated Chrome when it is not running.")
+@click.option("--headless/--headed", default=headless_default(sys.platform, dict(os.environ)), show_default="headless on "
+              "Linux without a display, or per IMPOTS_HEADLESS=1/0",
+              help="Start the dedicated Chrome without a window. Nobody can sign in then: the session comes "
+                   "from the Mac through `impots auth-sync`.")
 @click.option("--debug", is_flag=True, help="Log debug details to stderr.")
 @click.pass_context
-def cli(ctx: click.Context, cdp_url: str, auto_launch: bool, debug: bool) -> None:
+def cli(ctx: click.Context, cdp_url: str, auto_launch: bool, headless: bool, debug: bool) -> None:
     """Documents and messagerie sécurisée of impots.gouv.fr (espace particulier)."""
     logging.basicConfig(level=logging.DEBUG if debug else logging.INFO,
                         format="%(message)s", stream=sys.stderr)
-    ctx.obj = {"cdp_url": cdp_url, "auto_launch": auto_launch}
+    ctx.obj = {"cdp_url": cdp_url, "auto_launch": auto_launch, "headless": headless}
 
 
 @cli.command(epilog="\b\nExamples:\n  impots login\n  impots login --timeout 600")
 @click.option("--timeout", default=300, show_default=True, help="Seconds to wait for the sign-in.")
 @click.pass_context
 def login(ctx: click.Context, timeout: int) -> None:
-    """Open the dedicated Chrome on the login page and wait for the sign-in."""
+    """Open the dedicated Chrome on the login page, wait for the sign-in, then save the session.
+
+    The session goes to ~/.config/impots-cli/config.json and, through the vault
+    broker, to the machines with no display (`impots auth-sync` retries a sync).
+    """
+    if ctx.obj["headless"]:
+        raise click.ClickException(f"Chrome runs headless here, so nobody can sign in: {SHARE_FIX}; "
+                                   "this machine then loads that session.")
     tab = open_tab(ctx)
     tab.navigate(HOME_URL)
     tab.call("Page.bringToFront")
@@ -640,6 +875,7 @@ def login(ctx: click.Context, timeout: int) -> None:
         except click.ClickException:
             html = ""
         if parse_logged_in(html):
+            save_session(tab)
             click.echo("signed in")
             return
         time.sleep(2)
@@ -659,16 +895,22 @@ def connect(ctx: click.Context, as_json: bool) -> None:
     try:
         ensure_on_site(tab)
         home = parse_home(tab.ev("(async()=>await (await fetch('/enp/accueilensupres.do')).text())()"))
-    except click.ClickException:
+        save_session(tab)
+        next_step = None
+    except click.ClickException as exc:
         home = None
-        tab.navigate(HOME_URL)
-        tab.call("Page.bringToFront")
+        if ctx.obj["headless"]:
+            next_step = str(exc.message)
+        else:
+            tab.navigate(HOME_URL)
+            tab.call("Page.bringToFront")
+            next_step = ("Sign in in the Chrome window that just opened on the impots.gouv.fr login page "
+                         "(numéro fiscal + mot de passe, or FranceConnect), then ask again.")
     data = {
         "connected": home is not None,
         "name": (home or {}).get("name"),
         "unread_messages": (home or {}).get("unread_messages"),
-        "next": None if home else "Sign in in the Chrome window that just opened on the impots.gouv.fr login page "
-                                  "(numéro fiscal + mot de passe, or FranceConnect), then ask again.",
+        "next": next_step,
     }
     emit(data, as_json, lambda d: click.echo(
         f"connected\t{d['name']}" if d["connected"] else f"not signed in\t{d['next']}"))
@@ -686,6 +928,40 @@ def whoami(ctx: click.Context, as_json: bool) -> None:
     data = {**home, "fiscal_number": parse_fiscal_number(msg_html)}
     emit(data, as_json, lambda d: click.echo(
         f"{d['name']}\t{d['fiscal_number']}\t{d['unread_messages']} unread message(s)"))
+
+
+@cli.command("auth-status", epilog="\b\nExamples:\n  impots auth-status\n  impots auth-status --json")
+@click.option("--json", "as_json", is_flag=True, help="JSON output.")
+def auth_status(as_json: bool) -> None:
+    """Where the saved session lives: vault, local copy, pending sync (no secrets)."""
+    local = read_local_config()
+    meta = auth_broker("status") or {"connector": CONNECTOR, "source": "local" if local else "none",
+                                     "pending": False, "last_sync": None}
+    meta.update(local=CONFIG_PATH.exists(), saved_at=local.get("saved_at"))
+    if pending_marker().exists():
+        meta.update(source="pending", pending=True)
+    if as_json:
+        click.echo(json.dumps(meta))
+    else:
+        click.echo(f"{meta.get('source')}; pending={meta.get('pending')}; local={meta['local']}; "
+                   f"saved_at={meta['saved_at']}; last_sync={meta.get('last_sync')}")
+
+
+@cli.command("auth-sync", epilog="\b\nExamples:\n  impots auth-sync")
+def auth_sync() -> None:
+    """Push the locally saved session to the vault; exits 3 while the sync is still pending."""
+    cfg = read_local_config()
+    if not cfg.get("cookies"):
+        raise click.ClickException("no saved session to synchronize; sign in on the Mac with `impots login` first.")
+    meta = auth_broker("save", cfg)
+    if not meta:
+        raise click.ClickException("vault broker `claudine-secret` unavailable; the local session is kept. "
+                                   "Retry `impots auth-sync` once it is installed and unlocked.")
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        pending_marker().unlink(missing_ok=True)
+    click.echo(json.dumps(meta))
+    if meta.get("pending"):
+        raise click.exceptions.Exit(3)
 
 
 @cli.command(epilog="\b\nExamples:\n  impots documents\n  impots documents --year 2026\n"
