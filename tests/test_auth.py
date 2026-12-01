@@ -177,33 +177,32 @@ def broker(monkeypatch, isolated_session):
     return answers, calls
 
 
-def test_save_config_synced_to_vault_clears_pending(broker):
-    broker[0]["save"] = {"source": "vault", "pending": False}
-    ic.save_config({"cookies": SAVED})
-    assert not ic.pending_marker().exists()
-
-
-def test_save_config_unsynced_keeps_pending(broker):
-    broker[0]["save"] = {"source": "local", "pending": True}
+def test_save_config_with_broker_leaves_pending(broker):
     ic.save_config({"cookies": SAVED})
     assert ic.pending_marker().exists()
 
 
-def test_save_config_sends_session_to_broker(broker):
+def test_save_config_never_calls_the_broker(broker):
     ic.save_config({"cookies": SAVED})
-    assert broker[1] == [("save", {"cookies": SAVED})]
+    assert broker[1] == []
+
+
+def test_save_session_never_calls_the_broker(broker):
+    ic.save_session(CookieTab([cdp("fsdgfippart", "fresh")]))
+    assert broker[1] == []
 
 
 def test_load_config_prefers_pending_local_login(broker):
     broker[0]["load"] = {"cookies": [{**SAVED[0], "value": "vault"}]}
-    ic.save_config({"cookies": SAVED})  # the stub leaves it pending
+    ic.save_config({"cookies": SAVED})
     assert ic.load_config()["cookies"][0]["value"] == "saved"
 
 
-def test_load_config_prefers_vault_over_synced_local(broker):
+def test_load_config_prefers_vault_once_synced(broker):
     broker[0].update(save={"source": "vault", "pending": False},
                      load={"cookies": [{**SAVED[0], "value": "vault"}]})
     ic.save_config({"cookies": SAVED})
+    CliRunner().invoke(ic.cli, ["auth-sync"])
     assert ic.load_config()["cookies"][0]["value"] == "vault"
 
 
@@ -275,6 +274,13 @@ def test_auth_sync_exits_3_while_pending(broker):
     ic.save_config({"cookies": SAVED})
     broker[0]["save"] = {"source": "local", "pending": True}
     assert CliRunner().invoke(ic.cli, ["auth-sync"]).exit_code == 3
+
+
+def test_auth_sync_sends_saved_session_to_broker(broker):
+    ic.save_config({"cookies": SAVED})
+    broker[0]["save"] = {"source": "vault", "pending": False}
+    CliRunner().invoke(ic.cli, ["auth-sync"])
+    assert broker[1] == [("save", {"cookies": SAVED})]
 
 
 def test_auth_sync_clears_pending_once_in_vault(broker):

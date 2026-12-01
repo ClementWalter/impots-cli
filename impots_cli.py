@@ -28,9 +28,10 @@ demand and keeps cookies and device trust between runs; `impots login` opens
 it on the login page and waits for the person to sign in. On a machine with no
 display (a Linux box) that Chrome runs headless and nobody can sign in there:
 the session comes from the Mac instead. A login saves the DGFiP session
-cookies through the shared vault broker (`claudine-secret auth … impots`) and
-to ~/.config/impots-cli/config.json; a profile with no session loads them back
-and sets them in Chrome over CDP before the first page load.
+cookies to ~/.config/impots-cli/config.json; `impots auth-sync` pushes them to
+the shared vault broker (`claudine-secret auth … impots`), the only command
+that writes to the vault. A profile with no session loads them back and sets
+them in Chrome over CDP before the first page load.
 """
 
 from __future__ import annotations
@@ -546,7 +547,10 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    """Atomic chmod-600 write, then a best-effort vault sync."""
+    """Atomic chmod-600 write of the working copy, marked pending until `impots auth-sync`.
+
+    The vault is never written here, so a login never prompts for 1Password.
+    """
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     marker = pending_marker()
     marker.touch(mode=0o600)
@@ -562,12 +566,8 @@ def save_config(cfg: dict) -> None:
         Path(tmp).unlink(missing_ok=True)
     if not Path(broker_helper()).exists():
         marker.unlink(missing_ok=True)  # no vault on this machine: the local file is the source
-        return
-    meta = auth_broker("save", cfg)
-    if meta.get("source") == "vault" and not meta.get("pending"):
-        marker.unlink(missing_ok=True)
     else:
-        log.warning("session saved locally; vault synchronization is pending (`impots auth-sync`)")
+        log.info("session saved locally; run `impots auth-sync` to share it through the vault")
 
 
 def save_session(tab: "Tab") -> bool:
@@ -857,8 +857,8 @@ def cli(ctx: click.Context, cdp_url: str, auto_launch: bool, headless: bool, deb
 def login(ctx: click.Context, timeout: int) -> None:
     """Open the dedicated Chrome on the login page, wait for the sign-in, then save the session.
 
-    The session goes to ~/.config/impots-cli/config.json and, through the vault
-    broker, to the machines with no display (`impots auth-sync` retries a sync).
+    The session goes to ~/.config/impots-cli/config.json; `impots auth-sync`
+    then shares it through the vault with the machines with no display.
     """
     if ctx.obj["headless"]:
         raise click.ClickException(f"Chrome runs headless here, so nobody can sign in: {SHARE_FIX}; "
